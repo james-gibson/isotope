@@ -2,9 +2,7 @@ package isotope
 
 import (
 	"crypto/ed25519"
-	"encoding/base64"
 	"fmt"
-	"strings"
 )
 
 // PublicSeedCluster is the conventional *name* of the lab's public base seed.
@@ -23,21 +21,20 @@ const PublicSeedCluster = "seed-42"
 // naming seed-42 is not enough, its key has to be there. That is what makes an
 // offline cluster trust exactly what an online one does: the difference between
 // them is connectivity, never authority.
+// ParseRoots is the Ed25519-only form kept for callers written before ML-DSA
+// support. New code should use ParseRootKeys, which also accepts ML-DSA-65 roots;
+// an ML-DSA key here is an error rather than a silently dropped pin.
 func ParseRoots(configured map[string]string) (map[string]ed25519.PublicKey, error) {
-	roots := make(map[string]ed25519.PublicKey, len(configured))
-	for name, encoded := range configured {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			return nil, fmt.Errorf("root with an empty name")
+	keys, err := ParseRootKeys(configured)
+	if err != nil {
+		return nil, err
+	}
+	roots := make(map[string]ed25519.PublicKey, len(keys))
+	for name, key := range keys {
+		if key.AlgorithmName() != AlgorithmEd25519 {
+			return nil, fmt.Errorf("root %q is %s; use ParseRootKeys to pin a post-quantum root", name, key.AlgorithmName())
 		}
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
-		if err != nil {
-			return nil, fmt.Errorf("root %q: public key is not base64: %w", name, err)
-		}
-		if len(raw) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("root %q: public key is %d bytes, want %d", name, len(raw), ed25519.PublicKeySize)
-		}
-		roots[name] = ed25519.PublicKey(raw)
+		roots[name] = key.Ed25519
 	}
 	return roots, nil
 }

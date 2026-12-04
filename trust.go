@@ -2,6 +2,8 @@ package isotope
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -112,9 +114,14 @@ type TrustConfig struct {
 	// including derived subkeys handed to child clusters. A symmetric cluster
 	// that is not named here cannot be attested, whatever its registry says.
 	Secrets map[string]string
-	// Roots maps a trust root's name to its ed25519 public key (base64). A
-	// certificate issued by a root named here is accepted, which is how a private
-	// cluster trusts another cluster's members without holding their secret.
+	// Roots maps a trust root's name to its public key (base64). A certificate
+	// issued by a root named here is accepted, which is how a private cluster
+	// trusts another cluster's members without holding their secret.
+	//
+	// Both Ed25519 (32-byte) and ML-DSA-65 (1952-byte) keys are accepted; the
+	// algorithm is inferred from the decoded length. Pin only ML-DSA-65 roots to
+	// require quantum-safe evidence — a verifier that also pins Ed25519 roots
+	// still accepts Ed25519 receipts.
 	// Nothing is implicit: an empty map pins nothing, so a cluster trusts exactly
 	// what it was given, online or offline (docs/trust-roots.md).
 	Roots map[string]string
@@ -152,11 +159,26 @@ func (v *TrustVerdict) explain(format string, args ...any) {
 // checked against. There is no implicit root: what a cluster trusts is what its
 // configuration (ultimately its seed) pinned.
 func (c TrustConfig) keyring() (Keyring, error) {
-	roots, err := ParseRoots(c.Roots)
+	keys, err := ParseRootKeys(c.Roots)
 	if err != nil {
 		return Keyring{}, err
 	}
-	return Keyring{Roots: roots, Secrets: c.Secrets}, nil
+	keyring := Keyring{Secrets: c.Secrets}
+	for name, key := range keys {
+		switch key.AlgorithmName() {
+		case AlgorithmEd25519:
+			if keyring.Roots == nil {
+				keyring.Roots = make(map[string]ed25519.PublicKey)
+			}
+			keyring.Roots[name] = key.Ed25519
+		case AlgorithmMLDSA65:
+			if keyring.MLDSARoots == nil {
+				keyring.MLDSARoots = make(map[string]*mldsa.PublicKey)
+			}
+			keyring.MLDSARoots[name] = key.MLDSA65
+		}
+	}
+	return keyring, nil
 }
 
 // VerifyTrust determines the initial 42i trust rung for a registering isotope.

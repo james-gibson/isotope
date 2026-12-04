@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -25,6 +26,11 @@ const (
 	// certificate that chains the cluster to a root. Any verifier that pins the
 	// root can check it without being able to mint.
 	SchemeEd25519 = "ed25519"
+	// SchemeMLDSA65 is the post-quantum counterpart of SchemeEd25519: a
+	// ML-DSA-65 (FIPS 204) signature over the receipt, with the same one-hop
+	// certificate chain. It is not quantum-vulnerable, and a verifier that pins
+	// only ML-DSA-65 roots accepts only this scheme.
+	SchemeMLDSA65 = "ml-dsa-65"
 )
 
 // Certificate binds a cluster's signing key to an issuer: a trust root
@@ -37,12 +43,20 @@ const (
 // that belongs in docs/trust-roots.md first.
 type Certificate struct {
 	Cluster   string   `json:"cluster"`
-	PublicKey string   `json:"public_key"` // base64 std, ed25519 public key
+	PublicKey string   `json:"public_key"` // base64 std; ed25519 (32B) or ml-dsa-65 (1952B)
 	Issuer    string   `json:"issuer"`     // root name, or the cluster itself
 	Scope     []string `json:"scope,omitempty"`
 	NotAfter  int64    `json:"not_after,omitempty"` // unix seconds; 0 means no expiry
-	Signature string   `json:"signature"`           // base64 std
+	// Algorithm is how the issuer signed this certificate: "ed25519" (or empty,
+	// the pre-quantum default) or "ml-dsa-65". It does not describe the subject
+	// key: PublicKey's algorithm is inferred from its decoded length.
+	Algorithm string `json:"algorithm,omitempty"`
+	Signature string `json:"signature"` // base64 std
 }
+
+// EffectiveAlgorithm reports the algorithm that signed the certificate, treating
+// the empty string as Ed25519.
+func (c Certificate) EffectiveAlgorithm() string { return effectiveAlgorithm(c.Algorithm) }
 
 // Certificate scopes. Empty means "attest" only, so a certificate minted for the
 // directory role cannot be replayed as an attestation grant.
@@ -65,6 +79,21 @@ func SignCertificate(cert Certificate, issuerKey ed25519.PrivateKey) (Certificat
 	if len(issuerKey) != ed25519.PrivateKeySize {
 		return Certificate{}, fmt.Errorf("issuer key has length %d, want %d", len(issuerKey), ed25519.PrivateKeySize)
 	}
+	if cert.Algorithm != "" && effectiveAlgorithm(cert.Algorithm) != AlgorithmEd25519 {
+		return Certificate{}, fmt.Errorf("certificate asks for %s but an ed25519 key was given", cert.Algorithm)
+	}
+	cert.Algorithm = ""
+	return SignCertificateWith(cert, issuerKey)
+}
+
+// SignCertificateMLDSA65 issues a cluster certificate signed with an ML-DSA-65
+// (FIPS 204) issuer key. The certificate carries the algorithm so a verifier
+// never has to guess whether to check an Ed25519 or an ML-DSA signature.
+func SignCertificateMLDSA65(cert Certificate, issuerKey *mldsa.PrivateKey) (Certificate, error) {
+	if issuerKey == nil {
+		return Certificate{}, errors.New("ml-dsa-65 certificate needs an issuer key")
+	}
+	cert.Algorithm = AlgorithmMLDSA65
 	return SignCertificateWith(cert, issuerKey)
 }
 
@@ -86,12 +115,22 @@ func SignCertificateWith(cert Certificate, signer crypto.Signer) (Certificate, e
 	if signer == nil {
 		return Certificate{}, errors.New("certificate needs a signer")
 	}
+	alg := cert.EffectiveAlgorithm()
+	var wantSig int
+	switch alg {
+	case AlgorithmEd25519:
+		wantSig = ed25519.SignatureSize
+	case AlgorithmMLDSA65:
+		wantSig = mldsaSignatureSize
+	default:
+		return Certificate{}, fmt.Errorf("certificate asks for unsupported algorithm %q", cert.Algorithm)
+	}
 	sig, err := signer.Sign(rand.Reader, cert.marshal(), crypto.Hash(0))
 	if err != nil {
 		return Certificate{}, fmt.Errorf("sign certificate: %w", err)
 	}
-	if len(sig) != ed25519.SignatureSize {
-		return Certificate{}, fmt.Errorf("signer returned a %d-byte signature, want %d", len(sig), ed25519.SignatureSize)
+	if len(sig) != wantSig {
+		return Certificate{}, fmt.Errorf("signer returned a %d-byte signature, want %d for %s", len(sig), wantSig, alg)
 	}
 	cert.Signature = base64.StdEncoding.EncodeToString(sig)
 	return cert, nil
@@ -101,14 +140,21 @@ func SignCertificateWith(cert Certificate, signer crypto.Signer) (Certificate, e
 // with a separator that cannot appear in a cluster name or a base64 key.
 func (c Certificate) marshal() []byte {
 	scope := strings.Join(c.Scope, ",")
-	return []byte(strings.Join([]string{
+	fields := []string{
 		certificateDomain,
 		c.Cluster,
 		c.PublicKey,
 		c.Issuer,
 		scope,
 		fmt.Sprintf("%d", c.NotAfter),
-	}, "\n"))
+	}
+	// Ed25519 keeps the original byte string so certificates signed before
+	// ML-DSA existed keep verifying. ML-DSA appends its algorithm, so an
+	// ML-DSA signature can never be read as an Ed25519 one (and vice versa).
+	if c.EffectiveAlgorithm() == AlgorithmMLDSA65 {
+		fields = append(fields, AlgorithmMLDSA65)
+	}
+	return []byte(strings.Join(fields, "\n"))
 }
 
 // VerifyCertificate checks the certificate against the roots a verifier pins, and
@@ -118,41 +164,70 @@ func (c Certificate) marshal() []byte {
 // simply not evidence here, which is why the error names the missing root rather
 // than claiming a forgery.
 func (c Certificate) VerifyCertificate(roots map[string]ed25519.PublicKey, now time.Time) (ed25519.PublicKey, error) {
+	tagged := make(map[string]RootKey, len(roots))
+	for name, pub := range roots {
+		tagged[name] = RootKey{Algorithm: AlgorithmEd25519, Ed25519: pub}
+	}
+	key, err := c.VerifyCertificateKey(tagged, now)
+	if err != nil {
+		return nil, err
+	}
+	if key.AlgorithmName() != AlgorithmEd25519 {
+		return nil, fmt.Errorf("%w: certificate for %q names an %s key; use VerifyCertificateKey", ErrAttestation, c.Cluster, key.AlgorithmName())
+	}
+	return key.Ed25519, nil
+}
+
+// VerifyCertificateKey is VerifyCertificate with algorithm-tagged roots. It
+// accepts both Ed25519 and ML-DSA-65 issuers and returns the subject key (which
+// may itself be either algorithm).
+//
+// The issuer's algorithm must match the certificate: a certificate that says
+// "ml-dsa-65" is never checked with an Ed25519 pin, so an algorithm cannot be
+// downgraded by editing the certificate.
+func (c Certificate) VerifyCertificateKey(roots map[string]RootKey, now time.Time) (RootKey, error) {
 	if c.Cluster == "" || c.PublicKey == "" || c.Issuer == "" {
-		return nil, fmt.Errorf("%w: certificate is missing a field", ErrAttestation)
+		return RootKey{}, fmt.Errorf("%w: certificate is missing a field", ErrAttestation)
+	}
+	if !SupportedAlgorithm(c.Algorithm) {
+		return RootKey{}, fmt.Errorf("%w: certificate for %q names unsupported algorithm %q", ErrAttestation, c.Cluster, c.Algorithm)
 	}
 	if c.NotAfter != 0 && now.Unix() > c.NotAfter {
-		return nil, fmt.Errorf("%w: certificate for %q expired at %s", ErrAttestation, c.Cluster, time.Unix(c.NotAfter, 0).UTC().Format(time.RFC3339))
+		return RootKey{}, fmt.Errorf("%w: certificate for %q expired at %s", ErrAttestation, c.Cluster, time.Unix(c.NotAfter, 0).UTC().Format(time.RFC3339))
 	}
 	scope := c.Scope
 	if len(scope) == 0 {
 		scope = []string{ScopeAttest}
 	}
 	if !hasScope(scope, ScopeAttest) {
-		return nil, fmt.Errorf("%w: certificate for %q does not grant %q (scope %v)", ErrAttestation, c.Cluster, ScopeAttest, scope)
+		return RootKey{}, fmt.Errorf("%w: certificate for %q does not grant %q (scope %v)", ErrAttestation, c.Cluster, ScopeAttest, scope)
 	}
 
 	root, pinned := roots[c.Issuer]
 	if !pinned {
 		if c.Issuer == c.Cluster {
-			return nil, fmt.Errorf("%w: %q is self-signed and its key is not pinned", ErrAttestation, c.Cluster)
+			return RootKey{}, fmt.Errorf("%w: %q is self-signed and its key is not pinned", ErrAttestation, c.Cluster)
 		}
-		return nil, fmt.Errorf("%w: issuer %q is not a pinned root", ErrAttestation, c.Issuer)
+		return RootKey{}, fmt.Errorf("%w: issuer %q is not a pinned root", ErrAttestation, c.Issuer)
+	}
+	if root.AlgorithmName() != c.EffectiveAlgorithm() {
+		return RootKey{}, fmt.Errorf("%w: certificate for %q is signed with %s but root %q is %s",
+			ErrAttestation, c.Cluster, c.EffectiveAlgorithm(), c.Issuer, root.AlgorithmName())
 	}
 
 	sig, err := base64.StdEncoding.DecodeString(c.Signature)
 	if err != nil {
-		return nil, fmt.Errorf("%w: certificate signature is not base64: %w", ErrAttestation, err)
+		return RootKey{}, fmt.Errorf("%w: certificate signature is not base64: %w", ErrAttestation, err)
 	}
-	if !ed25519.Verify(root, c.marshal(), sig) {
-		return nil, fmt.Errorf("%w: certificate for %q is not signed by %q", ErrAttestation, c.Cluster, c.Issuer)
+	if verifyErr := root.Verify(c.marshal(), sig); verifyErr != nil {
+		return RootKey{}, fmt.Errorf("%w: certificate for %q is not signed by %q: %w", ErrAttestation, c.Cluster, c.Issuer, verifyErr)
 	}
 
-	pub, err := base64.StdEncoding.DecodeString(c.PublicKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: certificate for %q carries no usable public key", ErrAttestation, c.Cluster)
+	subject, err := ParseRootKey(c.PublicKey)
+	if err != nil {
+		return RootKey{}, fmt.Errorf("%w: certificate for %q carries no usable public key: %w", ErrAttestation, c.Cluster, err)
 	}
-	return ed25519.PublicKey(pub), nil
+	return subject, nil
 }
 
 func hasScope(scope []string, want string) bool {
@@ -181,11 +256,51 @@ func SignReceiptEd25519(clusterKey ed25519.PrivateKey, cert Certificate, endpoin
 	}
 }
 
-// receiptBytes is the Ed25519-signed byte string.
+// SignReceiptMLDSA65 signs a receipt with a post-quantum cluster key. The
+// certificate must carry the matching ML-DSA-65 public key; the receipt scheme
+// tells the verifier which half of its keyring to use.
+//
+// A verifier that needs quantum safety pins only ML-DSA-65 roots. A verifier
+// that accepts both algorithms is explicitly hybrid: it still accepts an
+// Ed25519 receipt, which an adversary with a quantum computer could forge.
+func SignReceiptMLDSA65(clusterKey *mldsa.PrivateKey, cert Certificate, endpoint string, now time.Time) (Attestation, error) {
+	if clusterKey == nil {
+		return Attestation{}, errors.New("ml-dsa-65 receipt needs a cluster key")
+	}
+	subject, err := ParseRootKey(cert.PublicKey)
+	if err != nil {
+		return Attestation{}, fmt.Errorf("certificate carries no usable cluster key: %w", err)
+	}
+	if subject.AlgorithmName() != AlgorithmMLDSA65 || !subject.MLDSA65.Equal(clusterKey.Public()) {
+		return Attestation{}, errors.New("ml-dsa-65 receipt key does not match the certificate's public key")
+	}
+	issued := now.Unix()
+	sig, err := clusterKey.Sign(rand.Reader, receiptMessage(SchemeMLDSA65, cert.Cluster, endpoint, issued), crypto.Hash(0))
+	if err != nil {
+		return Attestation{}, fmt.Errorf("sign ml-dsa-65 receipt: %w", err)
+	}
+	return Attestation{
+		Cluster:   cert.Cluster,
+		IssuedAt:  issued,
+		Scheme:    SchemeMLDSA65,
+		Signature: base64.StdEncoding.EncodeToString(sig),
+		Cert:      &cert,
+	}, nil
+}
+
+// receiptBytes is the Ed25519-signed byte string. It is kept byte-for-byte
+// compatible with receipts minted before ML-DSA support.
 func receiptBytes(cluster, endpoint string, issuedAt int64) []byte {
+	return receiptMessage(SchemeEd25519, cluster, endpoint, issuedAt)
+}
+
+// receiptMessage is the domain-separated byte string a receipt signs. The scheme
+// is part of the message, so an ML-DSA signature can never be replayed as an
+// Ed25519 receipt (or the reverse).
+func receiptMessage(scheme, cluster, endpoint string, issuedAt int64) []byte {
 	return []byte(strings.Join([]string{
 		AttestationDomain,
-		SchemeEd25519,
+		scheme,
 		cluster,
 		endpoint,
 		fmt.Sprintf("%d", issuedAt),
@@ -210,16 +325,19 @@ func (a Attestation) verifyEd25519(keyring Keyring, endpoint string, now time.Ti
 	if delta := now.Sub(time.Unix(a.IssuedAt, 0)); delta > skew || delta < -skew {
 		return fmt.Errorf("%w: issued %s away from now (skew allowed %s)", ErrAttestation, delta.Round(time.Second), skew)
 	}
-	pub, err := a.Cert.VerifyCertificate(keyring.Roots, now)
+	subject, err := a.Cert.VerifyCertificateKey(keyring.rootKeys(), now)
 	if err != nil {
 		return err
+	}
+	if subject.AlgorithmName() != AlgorithmEd25519 {
+		return fmt.Errorf("%w: ed25519 receipt's certificate names an %s cluster key", ErrAttestation, subject.AlgorithmName())
 	}
 	sig, err := base64.StdEncoding.DecodeString(a.Signature)
 	if err != nil {
 		return fmt.Errorf("%w: receipt signature is not base64: %w", ErrAttestation, err)
 	}
-	if !ed25519.Verify(pub, receiptBytes(a.Cluster, endpoint, a.IssuedAt), sig) {
-		return fmt.Errorf("%w: receipt for %q is not signed by its certificate's key", ErrAttestation, a.Cluster)
+	if err := subject.Verify(receiptBytes(a.Cluster, endpoint, a.IssuedAt), sig); err != nil {
+		return fmt.Errorf("%w: receipt for %q is not signed by its certificate's key: %w", ErrAttestation, a.Cluster, err)
 	}
 	return nil
 }

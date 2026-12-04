@@ -34,7 +34,7 @@ func TestResolveSignerReadsTheFileShape(t *testing.T) {
 	}
 	path := writeKey(t, priv)
 
-	s, err := resolveSigner("file:" + path)
+	s, err := resolveSigner("file:"+path, isotope.AlgorithmEd25519)
 	if err != nil {
 		t.Fatalf("resolveSigner: %v", err)
 	}
@@ -43,7 +43,7 @@ func TestResolveSignerReadsTheFileShape(t *testing.T) {
 	}
 
 	// A 32-byte seed is the other shape an operator's store produces.
-	s, err = resolveSigner("file:" + writeKey(t, priv.Seed()))
+	s, err = resolveSigner("file:"+writeKey(t, priv.Seed()), isotope.AlgorithmEd25519)
 	if err != nil {
 		t.Fatalf("resolveSigner(seed): %v", err)
 	}
@@ -53,12 +53,12 @@ func TestResolveSignerReadsTheFileShape(t *testing.T) {
 }
 
 func TestResolveSignerRejectsAnUnknownShape(t *testing.T) {
-	if _, err := resolveSigner("pkcs11:slot=9c"); err == nil {
+	if _, err := resolveSigner("pkcs11:slot=9c", isotope.AlgorithmEd25519); err == nil {
 		t.Fatal("an unbuilt signer shape was accepted")
 	} else if !strings.Contains(err.Error(), "pkcs11") {
 		t.Fatalf("error %q does not name the shape", err)
 	}
-	if _, err := resolveSigner("file:"); err == nil {
+	if _, err := resolveSigner("file:", isotope.AlgorithmEd25519); err == nil {
 		t.Fatal("a file signer with no path was accepted")
 	}
 }
@@ -71,7 +71,7 @@ func TestFileSignerSignsABundleAndANote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	s, err := resolveSigner("file:" + writeKey(t, priv))
+	s, err := resolveSigner("file:"+writeKey(t, priv), isotope.AlgorithmEd25519)
 	if err != nil {
 		t.Fatalf("resolveSigner: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestParsePublicKeyForms(t *testing.T) {
 	}
 	b64 := base64.StdEncoding.EncodeToString(pub)
 
-	if got, err := parsePublicKey(b64); err != nil || !got.Equal(pub) {
+	if got, err := parsePublicKey(b64); err != nil || !got.Ed25519.Equal(pub) {
 		t.Fatalf("base64: %v", err)
 	}
 
@@ -116,7 +116,7 @@ func TestParsePublicKeyForms(t *testing.T) {
 	if err := os.WriteFile(path, []byte(b64+"\n"), 0o600); err != nil {
 		t.Fatalf("write pub: %v", err)
 	}
-	if got, err := parsePublicKey("@" + path); err != nil || !got.Equal(pub) {
+	if got, err := parsePublicKey("@" + path); err != nil || !got.Ed25519.Equal(pub) {
 		t.Fatalf("@file: %v", err)
 	}
 
@@ -124,7 +124,7 @@ func TestParsePublicKeyForms(t *testing.T) {
 	if err := os.WriteFile(path, []byte(sshLine+"\n"), 0o600); err != nil {
 		t.Fatalf("write ssh pub: %v", err)
 	}
-	if got, err := parsePublicKey("@" + path); err != nil || !got.Equal(pub) {
+	if got, err := parsePublicKey("@" + path); err != nil || !got.Ed25519.Equal(pub) {
 		t.Fatalf("ssh line: %v", err)
 	}
 
@@ -172,7 +172,7 @@ func TestDecryptorsUnlockTheSameKey(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, spec := range []string{"age:" + keyFile, "sops:" + keyFile} {
-		s, err := resolveSigner(spec)
+		s, err := resolveSigner(spec, isotope.AlgorithmEd25519)
 		if err != nil {
 			t.Fatalf("resolveSigner(%s): %v", spec, err)
 		}
@@ -203,7 +203,7 @@ func TestDecodeKeyMaterialForms(t *testing.T) {
 		"dotenv": "OTHER=x\nSEED42_PRIVATE_KEY=" + b64 + "\n",
 		"yaml":   "private_key: " + b64 + "\n",
 	} {
-		key, err := decodeKeyMaterial(name, []byte(body))
+		key, err := decodeKeyMaterial(name, []byte(body), isotope.AlgorithmEd25519)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -220,7 +220,7 @@ func TestAgentSignsOnlyItsTwoOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	socket := startAgent(t, localSigner{key: priv})
+	socket := startAgent(t, localSigner{key: priv, alg: isotope.AlgorithmEd25519})
 
 	client := &agentSigner{socket: socket}
 	if got, ok := client.Public().(ed25519.PublicKey); !ok || !got.Equal(pub) {
@@ -262,7 +262,7 @@ func TestAgentSocketIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-	socket := startAgent(t, localSigner{key: priv})
+	socket := startAgent(t, localSigner{key: priv, alg: isotope.AlgorithmEd25519})
 
 	info, err := os.Stat(socket)
 	if err != nil {

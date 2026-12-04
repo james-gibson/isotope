@@ -78,14 +78,20 @@ acquire a path to a stranger's cluster just because that stranger adopted
 ```json
 {
   "cluster": "base-1234",
-  "public_key": "base64(ed25519)",
+  "public_key": "base64(ed25519 or ml-dsa-65)",
   "issuer": "seed-42",
   "scope": ["attest", "registry"],
   "not_after": 1798761600,
-  "signature": "base64(issuer signs: v1 || cluster || public_key || scope || not_after)"
+  "algorithm": "ml-dsa-65",
+  "signature": "base64(issuer signs: v1 || cluster || public_key || issuer || scope || not_after [|| ml-dsa-65])"
 }
 ```
 
+- `public_key` is the **subject** key and may be Ed25519 (32 bytes) or ML-DSA-65
+  (1952 bytes); the decoded length decides which.
+- `algorithm` is how the **issuer** signed. Empty (the default) means Ed25519;
+  `ml-dsa-65` appends the algorithm to the signed bytes. It never describes the
+  subject key.
 - `issuer` is a root name. `issuer == cluster` is a **self-signed private root**:
   valid only where that key is pinned, which is exactly the private case.
 - `scope` bounds what the cluster may attest for. Empty means `attest` only, so a
@@ -107,17 +113,51 @@ depth becomes a decision, not an accident, and it belongs in this document first
 
 An attestation now carries its scheme:
 
-| scheme | MAC | verified with | third parties can verify |
-| --- | --- | --- | --- |
-| `hmac-sha256` (default, `scheme` omitted) | HMAC over cluster \| endpoint \| issued_at | the cluster's secret, or a derived subkey | no — verification implies minting |
-| `ed25519` | signature by the cluster's key, plus the cluster's certificate | the root the certificate chains to | yes |
+| scheme | MAC | verified with | third parties can verify | quantum-safe |
+| --- | --- | --- | --- | --- |
+| `hmac-sha256` (default, `scheme` omitted) | HMAC over cluster \| endpoint \| issued_at | the cluster's secret, or a derived subkey | no — verification implies minting | no |
+| `ed25519` | signature by the cluster's key, plus the cluster's certificate | the root the certificate chains to | yes | no |
+| `ml-dsa-65` | FIPS 204 signature by the cluster's key, plus the cluster's certificate | the ML-DSA root the certificate chains to | yes | **yes** |
 
-Both bind cluster, endpoint and issue time, so neither can be replayed for
-another endpoint, and both are bounded by the verifier's skew window.
+All three bind cluster, endpoint and issue time, so none can be replayed for
+another endpoint, and all are bounded by the verifier's skew window. The scheme
+is part of the signed bytes, so an ML-DSA signature cannot be replayed as an
+Ed25519 receipt.
 
 The HMAC scheme stays for two reasons: every released producer uses it
 (adhd v0.10.0, smoke-alarm v0.13.0), and it is the right shape for a **derived
 subkey**, where the whole point is that the parent can compute the child's key.
+
+## Quantum safety
+
+`ed25519` is a classical signature. A cryptographically relevant quantum computer
+running Shor's algorithm can recover an Ed25519 private key from its public key,
+so a recorded receipt or certificate is forgeable after the fact. `hmac-sha256`
+is symmetric and is weakened by Grover's algorithm (halved security), not broken,
+but verification still implies the ability to mint, so it is not third-party
+evidence.
+
+`ml-dsa-65` (FIPS 204, formerly Dilithium) is the post-quantum signature scheme
+here. It is available in Go's standard library (`crypto/mldsa`) from Go 1.27. The
+protocol offers it as an additive scheme; it does not silently upgrade anything.
+
+**The pin is the policy.** A verifier accepts exactly the roots it pins:
+
+- Pin only ML-DSA-65 roots → only ML-DSA-65 receipts are accepted. This is the
+  quantum-safe configuration.
+- Pin only Ed25519 roots → only Ed25519 receipts are accepted (legacy).
+- Pin both → hybrid acceptance. Ed25519 receipts still verify, so the verifier is
+  **not** quantum-safe even though a PQ path exists. Treat this as a migration
+  state, not a destination.
+
+A key's algorithm is inferred from its decoded length (32 bytes = Ed25519, 1952
+bytes = ML-DSA-65), so the same `roots` map carries both and the operator does
+not need a second configuration format.
+
+Migrating a root: issue the new ML-DSA-65 root, pin it everywhere the old root is
+pinned, switch producers to `SignReceiptMLDSA65`/`-alg ml-dsa-65`, then remove
+the Ed25519 pin. Removing the Ed25519 pin is the step that actually makes the
+verifier quantum-safe. See [quantum-safe.md](quantum-safe.md).
 
 ## Derived subkeys
 
@@ -200,9 +240,11 @@ seed42 verify -in seed.json.enc -pub @seed-42.pub
 ```
 
 `SignSeedBundle` produces a detached `BundleSignature` — issuer, timestamp, the
-SHA-256 of the body, and an ed25519 signature over
-`isotope-seed-bundle-v1 || issuer || created_at || digest`. Three properties
-follow, and each is tested:
+SHA-256 of the body, and an Ed25519 or ML-DSA-65 signature over
+`isotope-seed-bundle-v1 || issuer || created_at || digest [|| ml-dsa-65]`. The
+algorithm travels in the signature (`algorithm`, empty means Ed25519), and an
+ML-DSA bundle verifies only against an ML-DSA root. Three properties follow, and
+each is tested:
 
 - **A verifier needs only the pinned public key.** No registry, no age identity,
   no decryption. That is what makes an offline cluster's trust equal to an online
@@ -219,14 +261,17 @@ follow, and each is tested:
 The root key does not have to be the key that signs. The shape the lab uses:
 
 ```
-YubiKey (authority)          seed issuer key              what verifiers pin
-  PIV slot, touch ───touch──▶ age/SOPS file ──decrypt──▶ ed25519  ──▶ "seed-42"
+YubiKey (authority)          seed issuer key                 what verifiers pin
+  PIV slot, touch ───touch──▶ age/SOPS file ──decrypt──▶ ed25519     ──▶ "seed-42"
+                                                          or ml-dsa-65 ──▶ "pq-seed-42"
                                                           │
                                               signs bundles and cluster certs
 ```
 
-- The **issuer key** is an ordinary ed25519 key whose public half is pinned as
-  `seed-42`. Nothing changes for a verifier.
+- The **issuer key** is an ordinary Ed25519 or ML-DSA-65 key whose public half is
+  pinned as `seed-42` (or another name). For ML-DSA, pass `-alg ml-dsa-65` or set
+  `SEED42_KEY_ALG`; the key's algorithm is never guessed. Nothing else changes
+  for a verifier.
 - Its private half is stored only encrypted — a SOPS file whose age recipient is
   the YubiKey's PIV slot, with `--touch-policy always`. Reading it requires the
   device and a physical touch; there is no unencrypted copy.
@@ -272,9 +317,11 @@ weaker: the key is on the host, and only the file mode protects it.
 ```go
 iso.TrustConfig{
     // Every root it accepts, named. Nothing is added for it: no entry, no trust.
+    // The decoded length selects the algorithm (32B Ed25519, 1952B ML-DSA-65).
     Roots: map[string]string{
-        "seed-42": "base64(ed25519 public key)", // public clusters
-        "home":    "base64(ed25519 public key)", // this private root
+        "seed-42":    "base64(ed25519 public key)",     // classical public clusters
+        "pq-seed-42": "base64(ml-dsa-65 public key)",  // quantum-safe public clusters
+        "home":       "base64(ed25519 public key)",     // this private root
     },
     // Symmetric clusters, including derived children.
     Secrets: map[string]string{"home-kb": derived},
@@ -299,6 +346,10 @@ the code refuses is inferring that from proximity, discovery, or the registry.
 - **No rung movement from scheme.** A certificate does not make a registration
   6 by itself; the registry and mDNS evidence still have to agree, because those
   are what say "this endpoint, here, now".
+- **No automatic quantum migration.** Adding ML-DSA-65 does not stop Ed25519
+  verification, and pinning both roots does not make a verifier quantum-safe.
+  The operator chooses by choosing pins; a protocol that silently upgraded would
+  break every existing receipt and every offline seed at once.
 - **No key material in the repo, and no public key in the library either.**
   `cmd/seed42` prints a keypair for the operator to provision; the public half
   goes into the seeds and cluster configs that should accept it, the private half

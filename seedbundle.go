@@ -35,9 +35,17 @@ type BundleSignature struct {
 	// Digest is "sha256:<hex>" of the signed bytes. It is signed too, so a
 	// mismatched body is named as such rather than as a bad signature.
 	Digest string `json:"digest"`
-	// Signature is base64(std) of the ed25519 signature over the bundle message.
+	// Algorithm is how the root signed: "ed25519" (or empty, the pre-quantum
+	// default) or "ml-dsa-65". It travels with the signature so a verifier
+	// never guesses.
+	Algorithm string `json:"algorithm,omitempty"`
+	// Signature is base64(std) of the signature over the bundle message.
 	Signature string `json:"signature"`
 }
+
+// EffectiveAlgorithm reports the signature algorithm, treating the empty string
+// as Ed25519.
+func (s BundleSignature) EffectiveAlgorithm() string { return effectiveAlgorithm(s.Algorithm) }
 
 // SignSeedBundle signs body with the root key.
 //
@@ -56,25 +64,47 @@ func SignSeedBundle(signer crypto.Signer, issuer string, body []byte, now time.T
 	if len(body) == 0 {
 		return BundleSignature{}, errors.New("seed bundle is empty")
 	}
+	alg, err := signerAlgorithm(signer)
+	if err != nil {
+		return BundleSignature{}, err
+	}
 	created := now.Unix()
-	sig, err := signer.Sign(rand.Reader, bundleMessage(issuer, created, body), crypto.Hash(0))
+	sig, err := signer.Sign(rand.Reader, bundleMessageFor(alg, issuer, created, body), crypto.Hash(0))
 	if err != nil {
 		return BundleSignature{}, fmt.Errorf("sign seed bundle: %w", err)
 	}
-	if len(sig) != ed25519.SignatureSize {
-		return BundleSignature{}, fmt.Errorf("signer returned a %d-byte signature, want %d", len(sig), ed25519.SignatureSize)
+	want := ed25519.SignatureSize
+	if alg == AlgorithmMLDSA65 {
+		want = mldsaSignatureSize
 	}
-	return BundleSignature{
+	if len(sig) != want {
+		return BundleSignature{}, fmt.Errorf("signer returned a %d-byte signature, want %d for %s", len(sig), want, alg)
+	}
+	out := BundleSignature{
 		Issuer:    issuer,
 		CreatedAt: created,
 		Digest:    bundleDigest(body),
 		Signature: base64.StdEncoding.EncodeToString(sig),
-	}, nil
+	}
+	if alg != AlgorithmEd25519 {
+		out.Algorithm = alg
+	}
+	return out, nil
 }
 
-// Verify checks the signature over body against a pinned root key. It needs no
-// network, no registry and no decryption: the bytes are what they are.
+// Verify checks the signature over body against a pinned Ed25519 root key. It is
+// the pre-quantum form; use VerifyWith for ML-DSA-65 or an algorithm-tagged root.
 func (s BundleSignature) Verify(pub ed25519.PublicKey, body []byte) error {
+	if s.EffectiveAlgorithm() != AlgorithmEd25519 {
+		return fmt.Errorf("%w: signature is %s; use VerifyWith with a %s root", ErrAttestation, s.EffectiveAlgorithm(), s.EffectiveAlgorithm())
+	}
+	return s.VerifyWith(RootKey{Algorithm: AlgorithmEd25519, Ed25519: pub}, body)
+}
+
+// VerifyWith checks the signature over body against a pinned root, Ed25519 or
+// ML-DSA-65. It needs no network, no registry and no decryption: the bytes are
+// what they are.
+func (s BundleSignature) VerifyWith(root RootKey, body []byte) error {
 	if s.Issuer == "" {
 		return fmt.Errorf("%w: seed bundle names no issuer", ErrAttestation)
 	}
@@ -84,30 +114,33 @@ func (s BundleSignature) Verify(pub ed25519.PublicKey, body []byte) error {
 	if want := bundleDigest(body); s.Digest != want {
 		return fmt.Errorf("%w: seed bundle digest is %s, signature covers %s", ErrAttestation, want, s.Digest)
 	}
+	if root.AlgorithmName() != s.EffectiveAlgorithm() {
+		return fmt.Errorf("%w: signature is %s but the pinned root is %s", ErrAttestation, s.EffectiveAlgorithm(), root.AlgorithmName())
+	}
 	sig, err := base64.StdEncoding.DecodeString(s.Signature)
 	if err != nil {
 		return fmt.Errorf("%w: seed bundle signature is not base64: %w", ErrAttestation, err)
 	}
-	if len(pub) != ed25519.PublicKeySize {
-		return fmt.Errorf("%w: root key has length %d, want %d", ErrAttestation, len(pub), ed25519.PublicKeySize)
-	}
-	if !ed25519.Verify(pub, bundleMessage(s.Issuer, s.CreatedAt, body), sig) {
-		return fmt.Errorf("%w: seed bundle is not signed by the pinned root", ErrAttestation)
+	if err := root.Verify(bundleMessageFor(s.EffectiveAlgorithm(), s.Issuer, s.CreatedAt, body), sig); err != nil {
+		return fmt.Errorf("%w: seed bundle is not signed by the pinned root: %w", ErrAttestation, err)
 	}
 	return nil
 }
 
-// bundleMessage is the signed byte string. The digest binds the body while the
-// issuer and time are signed beside it, so neither can be swapped without
-// breaking the signature.
-func bundleMessage(issuer string, createdAt int64, body []byte) []byte {
+// bundleMessageFor is the signed byte string for alg. ML-DSA appends its
+// algorithm so the two schemes cannot be confused.
+func bundleMessageFor(alg, issuer string, createdAt int64, body []byte) []byte {
 	sum := sha256.Sum256(body)
-	return []byte(strings.Join([]string{
+	fields := []string{
 		SeedBundleDomain,
 		issuer,
 		fmt.Sprintf("%d", createdAt),
 		hex.EncodeToString(sum[:]),
-	}, "\n"))
+	}
+	if effectiveAlgorithm(alg) == AlgorithmMLDSA65 {
+		fields = append(fields, AlgorithmMLDSA65)
+	}
+	return []byte(strings.Join(fields, "\n"))
 }
 
 func bundleDigest(body []byte) string {

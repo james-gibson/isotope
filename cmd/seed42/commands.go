@@ -1,15 +1,12 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
 	"time"
-
-	"crypto/ed25519"
 
 	"github.com/james-gibson/isotope"
 )
@@ -23,6 +20,7 @@ func signBundle(args []string) {
 	out := fs.String("out", "", "signature output (default: <in>.sig)")
 	issuer := fs.String("issuer", isotope.PublicSeedCluster, "root name the verifiers pin")
 	signerSpec := fs.String("signer", "env", "where the issuer key lives: env, file:PATH, age:PATH, sops:PATH or agent:PATH")
+	alg := fs.String("alg", "", "issuer key algorithm: ed25519 (default) or ml-dsa-65 (also $SEED42_KEY_ALG)")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*in) == "" {
@@ -32,7 +30,7 @@ func signBundle(args []string) {
 	if err != nil {
 		fail("read %s: %v", *in, err)
 	}
-	s, err := resolveSigner(*signerSpec)
+	s, err := resolveSigner(*signerSpec, *alg)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -87,7 +85,7 @@ func verifyBundle(args []string) {
 	if err != nil {
 		fail("%v", err)
 	}
-	if verifyErr := sig.Verify(pub, body); verifyErr != nil {
+	if verifyErr := sig.VerifyWith(pub, body); verifyErr != nil {
 		fail("%s", verifyErr)
 	}
 	fmt.Printf("ok: %s signed %s at %s\n", sig.Issuer, *in, time.Unix(sig.CreatedAt, 0).UTC().Format(time.RFC3339))
@@ -99,15 +97,16 @@ func verifyBundle(args []string) {
 func publicKey(args []string) {
 	fs := flag.NewFlagSet("public", flag.ExitOnError)
 	signerSpec := fs.String("signer", "env", "where the issuer key lives: env, file:PATH, age:PATH, sops:PATH or agent:PATH")
+	alg := fs.String("alg", "", "issuer key algorithm: ed25519 (default) or ml-dsa-65 (also $SEED42_KEY_ALG)")
 	_ = fs.Parse(args)
 
-	s, err := resolveSigner(*signerSpec)
+	s, err := resolveSigner(*signerSpec, *alg)
 	if err != nil {
 		fail("%v", err)
 	}
-	pub, ok := s.Public().(ed25519.PublicKey)
-	if !ok {
-		fail("signer has no ed25519 public key")
+	encoded, _, err := isotope.EncodePublicKey(s.Public())
+	if err != nil {
+		fail("%v", err)
 	}
-	fmt.Println(base64.StdEncoding.EncodeToString(pub))
+	fmt.Println(encoded)
 }

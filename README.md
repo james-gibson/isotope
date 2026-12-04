@@ -62,12 +62,25 @@ registration can rise above the floor:
 | Attested and registry-confirmed, mDNS did not confirm | 4 — Higher Authority |
 | Unattested, wrong secret, unknown cluster, or no matching registry entry | 2 — Harness Tools |
 
-Attestation comes in two schemes, and a verifier accepts either:
+Attestation comes in three schemes, and a verifier accepts the ones it is
+configured for:
 
-| scheme | proof | who can verify |
-| --- | --- | --- |
-| `hmac-sha256` | shared secret (or a **derived subkey** handed to a child cluster) | only holders of that secret — verification implies the ability to mint |
-| `ed25519` | the cluster's signature plus its **certificate** | any verifier that pins the issuing root |
+| scheme | proof | who can verify | quantum-safe |
+| --- | --- | --- | --- |
+| `hmac-sha256` | shared secret (or a **derived subkey** handed to a child cluster) | only holders of that secret — verification implies the ability to mint | no (128-bit classical) |
+| `ed25519` | the cluster's signature plus its **certificate** | any verifier that pins the issuing root | **no** — Shor recovers the key |
+| `ml-dsa-65` | the cluster's **FIPS 204** signature plus its certificate | any verifier that pins the issuing ML-DSA root | **yes** |
+
+Ed25519 is not quantum-safe. ML-DSA-65 (`crypto/mldsa`, Go 1.27+) is the
+post-quantum option. The schemes are additive: existing Ed25519 receipts keep
+verifying, and an operator that requires quantum safety pins **only** ML-DSA-65
+roots — a keyring that also pins an Ed25519 root still accepts Ed25519 evidence.
+See [docs/quantum-safe.md](docs/quantum-safe.md) for the threat model, the pin
+rules, and the migration path.
+
+This raises the module's `go` directive to **1.27** for `crypto/mldsa`. Consumers
+that cannot move yet keep the Ed25519 API from the previous release; no wire
+format changed.
 
 The public base seed is **`seed-42`** — a name, not a key compiled into isotope. A
 cluster pins the roots it accepts (in `seed.json`, or in the config it generates),
@@ -81,20 +94,31 @@ directional, and why a root's key is provisioned out of band rather than
 discovered.
 
 ```go
-// Ed25519: a certificate under a pinned root, and a receipt the cluster signs.
+// Ed25519 (classical): a certificate under a pinned root, and a receipt the
+// cluster signs. Kept for compatibility; not quantum-safe.
 cert, _ := isotope.SignCertificate(isotope.Certificate{
     Cluster: "base-1", PublicKey: pub, Issuer: isotope.PublicSeedCluster,
 }, rootKey)
 att := isotope.SignReceiptEd25519(clusterKey, cert, endpoint, time.Now())
 
+// ML-DSA-65 (post-quantum): the same certificate chain, signed and received
+// with FIPS 204 keys. Pin only ML-DSA roots to require quantum-safe evidence.
+pqCert, _ := isotope.SignCertificateMLDSA65(isotope.Certificate{
+    Cluster: "base-1", PublicKey: pqPub, Issuer: "pq-seed",
+}, pqRootKey)
+pqAtt, _ := isotope.SignReceiptMLDSA65(pqClusterKey, pqCert, endpoint, time.Now())
+
+// This map is HYBRID: it still accepts Ed25519 evidence. Delete the "seed-42"
+// entry to make the verifier quantum-safe.
 verdict := isotope.VerifyRegistration(ctx, isotope.TrustConfig{
     Roots: map[string]string{
-        "seed-42": publicRootPub, // pinning it is what admits public clusters
-        "home":    privateRootPub,
+        "seed-42": publicRootPub,   // 32-byte Ed25519 pin (classical)
+        "pq-seed": publicPQRootPub, // 1952-byte ML-DSA-65 pin (quantum-safe)
     },
-}, isotope.Registration{Endpoint: endpoint, Attestation: &att})
+}, isotope.Registration{Endpoint: endpoint, Attestation: &pqAtt})
 
 // Symmetric: a parent scopes a child without handing over its own secret.
+// (HMAC is not a signature and is not quantum-safe.)
 child := isotope.DeriveClusterSecret(parentSecret, "home-kb")
 ```
 
@@ -103,6 +127,11 @@ cluster (`seed42 certify -cluster base-1`), and signs a seed bundle
 (`seed42 sign -in seed.json.enc`, verified offline with `seed42 verify`). The
 private half comes from `$SEED42_PRIVATE_KEY` or `-signer file:PATH` and is never
 committed; a hardware slot fits the same `crypto.Signer` seam.
+
+Pass `-alg ml-dsa-65` (or set `SEED42_KEY_ALG=ml-dsa-65`) to use a post-quantum
+issuer. `-cluster-alg ml-dsa-65` generates a post-quantum cluster key. The
+algorithm is never guessed from key bytes: a 32-byte Ed25519 seed and a 32-byte
+ML-DSA seed look identical.
 | No registration | 0 — Absolute Zero |
 
 An mDNS miss costs the top rung and nothing else: a rolling restart looks exactly

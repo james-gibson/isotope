@@ -35,7 +35,8 @@ type Key struct {
 //
 // Only ed25519 is accepted. An RSA or ECDSA key is a different algorithm, and
 // silently refusing is better than pretending the pin means something it does
-// not.
+// not. OpenSSH has no standard ML-DSA key type, so a quantum-safe root is a
+// base64 ML-DSA-65 key pinned with ParseRootKey, not an ssh-ed25519 line.
 func ParseSSHEd25519(line string) (Key, error) {
 	fields := strings.Fields(strings.TrimSpace(line))
 	if len(fields) < 2 {

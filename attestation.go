@@ -3,6 +3,7 @@ package isotope
 import (
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -37,10 +38,11 @@ type Attestation struct {
 	// MAC is base64url(HMAC-SHA256(secret, domain || cluster || endpoint || issuedAt)).
 	// Set for SchemeHMAC.
 	MAC string `json:"mac,omitempty"`
-	// Signature is base64(ed25519 over the same fields) for SchemeEd25519.
+	// Signature is base64(ed25519 over the same fields) for SchemeEd25519, or
+	// base64(ml-dsa-65 over the same fields) for SchemeMLDSA65.
 	Signature string `json:"signature,omitempty"`
-	// Cert is the cluster's certificate for SchemeEd25519: the one-hop chain from
-	// a pinned root to the key that signed this receipt.
+	// Cert is the cluster's certificate for SchemeEd25519 and SchemeMLDSA65: the
+	// one-hop chain from a pinned root to the key that signed this receipt.
 	Cert *Certificate `json:"cert,omitempty"`
 }
 
@@ -80,9 +82,26 @@ type Keyring struct {
 	// ed25519 public key. A self-signed private certificate is valid only when
 	// its own name is pinned here.
 	Roots map[string]ed25519.PublicKey
+	// MLDSARoots maps an issuer name to its ML-DSA-65 (FIPS 204) public key.
+	// It is the post-quantum half of Roots; a verifier that wants quantum
+	// safety pins its roots here and leaves Roots empty, so an Ed25519 receipt
+	// cannot be substituted for a quantum-safe one.
+	MLDSARoots map[string]*mldsa.PublicKey
 	// Secrets maps a cluster name to its symmetric secret, including a derived
 	// subkey for a child cluster.
 	Secrets map[string]string
+}
+
+// rootKeys returns one algorithm-tagged view of both root maps.
+func (k Keyring) rootKeys() map[string]RootKey {
+	roots := make(map[string]RootKey, len(k.Roots)+len(k.MLDSARoots))
+	for name, pub := range k.Roots {
+		roots[name] = RootKey{Algorithm: AlgorithmEd25519, Ed25519: pub}
+	}
+	for name, pub := range k.MLDSARoots {
+		roots[name] = RootKey{Algorithm: AlgorithmMLDSA65, MLDSA65: pub}
+	}
+	return roots
 }
 
 // VerifyWith checks the receipt for endpoint against a keyring, accepting
@@ -92,6 +111,8 @@ func (a Attestation) VerifyWith(keyring Keyring, endpoint string, now time.Time,
 	switch a.EffectiveScheme() {
 	case SchemeEd25519:
 		return a.verifyEd25519(keyring, endpoint, now, skew)
+	case SchemeMLDSA65:
+		return a.verifyMLDSA65(keyring, endpoint, now, skew)
 	default:
 		secret, ok := keyring.Secrets[a.Cluster]
 		if !ok {
@@ -99,6 +120,42 @@ func (a Attestation) VerifyWith(keyring Keyring, endpoint string, now time.Time,
 		}
 		return a.Verify(secret, endpoint, now, skew)
 	}
+}
+
+// verifyMLDSA65 checks an ML-DSA-65 receipt and its certificate chain. The
+// certificate may be issued by either an Ed25519 or an ML-DSA root; the receipt
+// itself must be signed by the ML-DSA key the certificate names.
+func (a Attestation) verifyMLDSA65(keyring Keyring, endpoint string, now time.Time, skew time.Duration) error {
+	if a.Cert == nil {
+		return fmt.Errorf("%w: ml-dsa-65 receipt carries no certificate", ErrAttestation)
+	}
+	if a.Cert.Cluster != a.Cluster {
+		return fmt.Errorf("%w: receipt names %q but its certificate is for %q", ErrAttestation, a.Cluster, a.Cert.Cluster)
+	}
+	if a.Signature == "" {
+		return fmt.Errorf("%w: ml-dsa-65 receipt has no signature", ErrAttestation)
+	}
+	if skew <= 0 {
+		skew = DefaultAttestationSkew
+	}
+	if delta := now.Sub(time.Unix(a.IssuedAt, 0)); delta > skew || delta < -skew {
+		return fmt.Errorf("%w: issued %s away from now (skew allowed %s)", ErrAttestation, delta.Round(time.Second), skew)
+	}
+	subject, err := a.Cert.VerifyCertificateKey(keyring.rootKeys(), now)
+	if err != nil {
+		return err
+	}
+	if subject.AlgorithmName() != AlgorithmMLDSA65 {
+		return fmt.Errorf("%w: ml-dsa-65 receipt's certificate names an %s cluster key", ErrAttestation, subject.AlgorithmName())
+	}
+	sig, err := base64.StdEncoding.DecodeString(a.Signature)
+	if err != nil {
+		return fmt.Errorf("%w: receipt signature is not base64: %w", ErrAttestation, err)
+	}
+	if err := subject.Verify(receiptMessage(SchemeMLDSA65, a.Cluster, endpoint, a.IssuedAt), sig); err != nil {
+		return fmt.Errorf("%w: receipt for %q is not signed by its certificate's key: %w", ErrAttestation, a.Cluster, err)
+	}
+	return nil
 }
 
 // EffectiveScheme reports the receipt's scheme, treating an empty field as the

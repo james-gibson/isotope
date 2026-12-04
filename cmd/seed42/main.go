@@ -15,6 +15,7 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -33,7 +34,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "init":
-		initKey()
+		initKey(os.Args[2:])
 	case "certify":
 		certify(os.Args[2:])
 	case "sign":
@@ -52,8 +53,8 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `seed42 — the public base seed (seed-42)
 
-  seed42 init                 generate a keypair (prints both halves once)
-  seed42 certify -cluster ID  sign a cluster certificate with the seed key
+  seed42 init [-alg ml-dsa-65]  generate a keypair (prints both halves once)
+  seed42 certify -cluster ID    sign a cluster certificate with the seed key
   seed42 sign -in FILE        sign a seed bundle (a SOPS/age ciphertext is fine)
   seed42 verify -in FILE      verify a bundle's detached signature offline
   seed42 public               print the issuer public key (the half to pin)
@@ -77,13 +78,35 @@ online one does. The private half is never committed.
 	os.Exit(2)
 }
 
-func initKey() {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+func initKey(args []string) {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	algFlag := fs.String("alg", "", "issuer key algorithm: ed25519 (default) or ml-dsa-65 (also $SEED42_KEY_ALG)")
+	_ = fs.Parse(args)
+	alg, err := resolveAlgorithm(*algFlag)
 	if err != nil {
-		fail("generate key: %v", err)
+		fail("%v", err)
 	}
-	fmt.Printf("public  %s\n", base64.StdEncoding.EncodeToString(pub))
-	fmt.Printf("private %s\n", base64.StdEncoding.EncodeToString(priv))
+
+	switch alg {
+	case isotope.AlgorithmMLDSA65:
+		sk, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			fail("generate ML-DSA-65 key: %v", err)
+		}
+		fmt.Printf("algorithm %s\n", alg)
+		fmt.Printf("public  %s\n", base64.StdEncoding.EncodeToString(sk.PublicKey().Bytes()))
+		fmt.Printf("private %s\n", base64.StdEncoding.EncodeToString(sk.Bytes()))
+	case isotope.AlgorithmEd25519:
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			fail("generate key: %v", err)
+		}
+		fmt.Printf("algorithm %s\n", alg)
+		fmt.Printf("public  %s\n", base64.StdEncoding.EncodeToString(pub))
+		fmt.Printf("private %s\n", base64.StdEncoding.EncodeToString(priv))
+	default:
+		fail("unsupported algorithm %q", alg)
+	}
 	fmt.Println("\npublic  → the seeds and cluster configs that should accept public clusters")
 	fmt.Println("private → the operator store (or an age/SOPS file a YubiKey unlocks), never a repo")
 }
@@ -95,6 +118,8 @@ func certify(args []string) {
 	scope := fs.String("scope", isotope.ScopeAttest, "comma-separated scopes: attest, registry")
 	days := fs.Int("days", 90, "certificate lifetime in days; 0 means no expiry")
 	signerSpec := fs.String("signer", "env", "where the issuer key lives: env, file:PATH, age:PATH, sops:PATH or agent:PATH")
+	algFlag := fs.String("alg", "", "issuer key algorithm: ed25519 (default) or ml-dsa-65 (also $SEED42_KEY_ALG)")
+	clusterAlg := fs.String("cluster-alg", isotope.AlgorithmEd25519, "cluster key algorithm when -cluster-key is empty: ed25519 or ml-dsa-65")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*cluster) == "" {
@@ -104,16 +129,30 @@ func certify(args []string) {
 	var pubBase64 string
 	if *clusterKey != "" {
 		pubBase64 = *clusterKey
-	} else {
-		pub, _, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			fail("generate cluster key: %v", err)
+		if _, err := isotope.ParseRootKey(pubBase64); err != nil {
+			fail("cluster key: %v", err)
 		}
-		pubBase64 = base64.StdEncoding.EncodeToString(pub)
+	} else {
+		switch *clusterAlg {
+		case isotope.AlgorithmMLDSA65:
+			clusterKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+			if err != nil {
+				fail("generate cluster key: %v", err)
+			}
+			pubBase64 = base64.StdEncoding.EncodeToString(clusterKey.PublicKey().Bytes())
+		case isotope.AlgorithmEd25519:
+			pub, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				fail("generate cluster key: %v", err)
+			}
+			pubBase64 = base64.StdEncoding.EncodeToString(pub)
+		default:
+			fail("unsupported cluster algorithm %q", *clusterAlg)
+		}
 		fmt.Fprintf(os.Stderr, "generated a cluster key; the private half is NOT printed here — provision it with the cluster\n")
 	}
 
-	s, err := resolveSigner(*signerSpec)
+	s, err := resolveSigner(*signerSpec, *algFlag)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -132,8 +171,11 @@ func certify(args []string) {
 		fail("sign certificate: %v", err)
 	}
 
+	subject, _ := isotope.ParseRootKey(signed.PublicKey)
 	fmt.Printf("cluster   %s\n", signed.Cluster)
 	fmt.Printf("issuer    %s\n", signed.Issuer)
+	fmt.Printf("sig-alg   %s\n", signed.EffectiveAlgorithm())
+	fmt.Printf("key-alg   %s\n", subject.AlgorithmName())
 	fmt.Printf("public    %s\n", signed.PublicKey)
 	fmt.Printf("expires   %s\n", expiryString(signed.NotAfter))
 	fmt.Printf("cert      %s\n", base64.StdEncoding.EncodeToString(certJSON(signed)))

@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -43,6 +42,7 @@ type agentRequest struct {
 
 type agentResponse struct {
 	Public      string                   `json:"public,omitempty"`
+	Algorithm   string                   `json:"algorithm,omitempty"`
 	Signature   *isotope.BundleSignature `json:"signature,omitempty"`
 	Certificate *isotope.Certificate     `json:"certificate,omitempty"`
 	Error       string                   `json:"error,omitempty"`
@@ -113,11 +113,11 @@ func handleAgentConn(s signer, conn net.Conn) {
 func handleAgentRequest(s signer, req agentRequest, now time.Time) agentResponse {
 	switch req.Op {
 	case "public":
-		pub, ok := s.Public().(ed25519.PublicKey)
-		if !ok {
-			return agentResponse{Error: "signer has no ed25519 public key"}
+		encoded, alg, err := isotope.EncodePublicKey(s.Public())
+		if err != nil {
+			return agentResponse{Error: err.Error()}
 		}
-		return agentResponse{Public: base64.StdEncoding.EncodeToString(pub)}
+		return agentResponse{Public: encoded, Algorithm: alg}
 
 	case "sign-bundle":
 		body, err := base64.StdEncoding.DecodeString(req.Body)
@@ -151,7 +151,10 @@ func handleAgentRequest(s signer, req agentRequest, now time.Time) agentResponse
 
 // agentSigner is the client half: the same signer interface, backed by a running
 // agent. Nothing about the resulting signature differs from a local key.
-type agentSigner struct{ socket string }
+type agentSigner struct {
+	socket string
+	alg    string
+}
 
 func (a *agentSigner) call(req agentRequest) (agentResponse, error) {
 	conn, err := net.DialTimeout("unix", a.socket, agentDialTimeout)
@@ -178,11 +181,25 @@ func (a *agentSigner) Public() crypto.PublicKey {
 	if err != nil {
 		return nil
 	}
-	raw, err := base64.StdEncoding.DecodeString(resp.Public)
-	if err != nil || len(raw) != ed25519.PublicKeySize {
+	key, err := isotope.ParseRootKey(resp.Public)
+	if err != nil {
 		return nil
 	}
-	return ed25519.PublicKey(raw)
+	if key.AlgorithmName() == isotope.AlgorithmMLDSA65 {
+		return key.MLDSA65
+	}
+	return key.Ed25519
+}
+
+func (a *agentSigner) Algorithm() string {
+	if a.alg != "" {
+		return a.alg
+	}
+	resp, err := a.call(agentRequest{Op: "public"})
+	if err != nil || resp.Algorithm == "" {
+		return isotope.AlgorithmEd25519
+	}
+	return resp.Algorithm
 }
 
 func (a *agentSigner) SignCertificate(cert isotope.Certificate) (isotope.Certificate, error) {
@@ -220,6 +237,7 @@ func runAgent(args []string) {
 	in := fs.String("in", "", "how to unlock the issuer key: env, file:PATH, age:PATH or sops:PATH")
 	socket := fs.String("socket", "", "socket to serve (default: "+defaultAgentSocket()+")")
 	idle := fs.Duration("idle", 15*time.Minute, "close the socket after this long without a request")
+	alg := fs.String("alg", "", "issuer key algorithm: ed25519 (default) or ml-dsa-65 (also $SEED42_KEY_ALG)")
 	_ = fs.Parse(args)
 
 	if *idle <= 0 {
@@ -228,20 +246,20 @@ func runAgent(args []string) {
 	if strings.HasPrefix(*in, "agent:") {
 		fail("an agent cannot unlock another agent")
 	}
-	s, err := resolveSigner(*in)
+	s, err := resolveSigner(*in, *alg)
 	if err != nil {
 		fail("%v", err)
 	}
-	pub, ok := s.Public().(ed25519.PublicKey)
-	if !ok {
-		fail("unlocked signer has no ed25519 public key")
+	encoded, keyAlg, err := isotope.EncodePublicKey(s.Public())
+	if err != nil {
+		fail("%v", err)
 	}
 
 	path := *socket
 	if path == "" {
 		path = defaultAgentSocket()
 	}
-	fmt.Fprintf(os.Stderr, "unlocked; public %s\n", base64.StdEncoding.EncodeToString(pub))
+	fmt.Fprintf(os.Stderr, "unlocked; algorithm %s; public %s\n", keyAlg, encoded)
 	fmt.Fprintf(os.Stderr, "agent listening on %s (idle %s)\n", path, *idle)
 
 	if err := serveAgent(s, path, *idle); err != nil {

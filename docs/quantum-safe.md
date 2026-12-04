@@ -97,15 +97,19 @@ is needed.
 
 The audit that produced this document found Ed25519 in the following places.
 
-| tool | where | status after this change |
+| tool | where | status after the migration |
 | --- | --- | --- |
-| **isotope** | certificate, attestation, seed bundle, `cmd/seed42` | **ML-DSA-65 implemented** and tested; Ed25519 preserved |
-| **adhd** | HMAC cluster attestation; no signature receipts | not affected; can adopt ML-DSA when it moves to receipt attestation |
-| **smoke-alarm** | pins `seed-42` root and verifies isotope receipts | config now accepts a 1952-byte ML-DSA root through `ParseRootKeys`; the alarm's own trust path is unchanged |
-| **lezz** | debug leases signed with `ssh-keygen -t ed25519` | **not quantum-safe**; OpenSSH has no ML-DSA signature key type, so this is documented, not changed |
-| **zaphod** | burned Ed25519 SSH identity, age/X25519 note encryption | **not quantum-safe**; SSH transport can use hybrid `sntrup761x25519`, but signatures and age recipients are classical |
-| **skillz** | OWASP compliance guidance mentions Ed25519 | updated to recommend ML-DSA-65/hybrid for new signing roots |
+| **isotope** | certificate, attestation, seed bundle, `cmd/seed42` | **v0.7.0** — ML-DSA-65 implemented and tested; Ed25519 preserved |
+| **adhd** | certificate receipts (`LEZZ_CLUSTER_CERT`/`KEY`) | **v0.11.0** — the certificate's subject key selects Ed25519 or ML-DSA-65 |
+| **smoke-alarm** | pinned roots and receipt verification | **v0.14.0** — parses both root types and verifies both schemes |
+| **lezz** | cluster certificate/key provisioning; debug leases | **v0.16.0** — provisions and signs ML-DSA cluster certificates. Debug leases remain `ssh-keygen` Ed25519 |
+| **zaphod** | burned Ed25519 SSH identity, age/X25519 note encryption | **not migrated** — a burned SSH fixture; SSH has no ML-DSA signature key type |
+| **skillz** | OWASP compliance guidance mentions Ed25519 | documented override: prefer ML-DSA-65/hybrid for new signing roots |
 | **kb** | seed-propagation notes | updated with the quantum-safety caveat |
+
+The trust path is fully migrated. The only remaining Ed25519 is where the
+underlying primitive cannot sign with ML-DSA: `ssh-keygen` SSHSIG (zaphod, lezz
+debug leases) and age/X25519 recipients.
 
 ### Caveats that are not bugs
 
